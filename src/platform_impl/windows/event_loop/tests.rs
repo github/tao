@@ -167,3 +167,40 @@ fn target_paint_during_user_callback_is_buffered() {
     runner.reset_runner();
   }
 }
+
+/// A user-event message can reach the thread event target before its event is queued (the
+/// sending thread is preempted between the two steps). The window procedure must not wait for
+/// that thread; the delayed sender here bounds the wait if it does.
+#[test]
+fn user_event_message_without_a_queued_event_does_not_block() {
+  const SENDER_DELAY: std::time::Duration = std::time::Duration::from_secs(3);
+  unsafe {
+    let event_loop = EventLoop::<u32>::new(&mut PlatformSpecificEventLoopAttributes {
+      any_thread: true,
+      dpi_aware: false,
+      ..Default::default()
+    });
+    let runner = &event_loop.window_target.p.runner_shared;
+    runner.set_event_handler(|_, flow| *flow = ControlFlow::Wait);
+    runner.poll();
+    assert!(runner.take_panic_error().is_ok());
+    let target = runner.thread_msg_target();
+    let late_sender = event_loop.create_proxy();
+    let sender = std::thread::spawn(move || {
+      std::thread::sleep(SENDER_DELAY);
+      late_sender.send_event(7).is_ok()
+    });
+
+    let started = std::time::Instant::now();
+    SendMessageW(target, *USER_EVENT_MSG_ID, None, None);
+    let elapsed = started.elapsed();
+
+    assert!(sender.join().unwrap());
+    assert!(
+      elapsed < SENDER_DELAY / 2,
+      "the window procedure waited {elapsed:?} for an event that was not queued"
+    );
+    assert!(runner.take_panic_error().is_ok());
+    runner.reset_runner();
+  }
+}
