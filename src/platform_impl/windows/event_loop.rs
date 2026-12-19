@@ -8,7 +8,6 @@ mod runner;
 #[cfg(test)]
 mod tests;
 
-use crossbeam_channel::{self as channel, Receiver, Sender};
 use parking_lot::Mutex;
 use std::{
   cell::Cell,
@@ -17,7 +16,7 @@ use std::{
   marker::PhantomData,
   mem, panic,
   rc::Rc,
-  sync::{Arc, LazyLock},
+  sync::{Arc, LazyLock, Weak},
   thread,
   time::{Duration, Instant},
 };
@@ -123,7 +122,41 @@ impl<T> WindowData<T> {
 
 struct ThreadMsgTargetData<T: 'static> {
   event_loop_runner: EventLoopRunnerShared<T>,
-  user_event_receiver: Receiver<T>,
+  user_events: Arc<Mutex<UserEventQueue<T>>>,
+}
+
+/// Events sent with `EventLoopProxy::send_event` that the thread event target has not delivered
+/// yet. Each event is tagged so that a sender whose wake-up message could not be posted can take
+/// its own event back.
+struct UserEventQueue<T> {
+  next_id: u64,
+  events: VecDeque<(u64, T)>,
+}
+
+impl<T> UserEventQueue<T> {
+  fn new() -> Self {
+    Self {
+      next_id: 0,
+      events: VecDeque::new(),
+    }
+  }
+
+  fn push(&mut self, event: T) -> u64 {
+    let id = self.next_id;
+    self.next_id = id.wrapping_add(1);
+    self.events.push_back((id, event));
+    id
+  }
+
+  fn pop(&mut self) -> Option<T> {
+    self.events.pop_front().map(|(_, event)| event)
+  }
+
+  /// Removes the event pushed as `id`, unless the event loop has already taken it.
+  fn take_back(&mut self, id: u64) -> Option<T> {
+    let index = self.events.iter().position(|(queued, _)| *queued == id)?;
+    self.events.remove(index).map(|(_, event)| event)
+  }
 }
 
 impl<T> ThreadMsgTargetData<T> {
@@ -139,7 +172,7 @@ pub(crate) enum ProcResult {
 }
 
 pub struct EventLoop<T: 'static> {
-  thread_msg_sender: Sender<T>,
+  user_events: Weak<Mutex<UserEventQueue<T>>>,
   window_target: RootELW<T>,
   msg_hook: Option<Box<dyn FnMut(*const c_void) -> bool + 'static>>,
 }
@@ -197,12 +230,12 @@ impl<T: 'static> EventLoop<T> {
 
     let runner_shared = Rc::new(EventLoopRunner::new(thread_msg_target, wait_thread_id));
 
-    let thread_msg_sender =
+    let user_events =
       insert_event_target_window_data::<T>(thread_msg_target, runner_shared.clone());
     raw_input::register_all_mice_and_keyboards_for_raw_input(thread_msg_target, Default::default());
 
     EventLoop {
-      thread_msg_sender,
+      user_events,
       window_target: RootELW {
         p: EventLoopWindowTarget {
           thread_id,
@@ -288,7 +321,7 @@ impl<T: 'static> EventLoop<T> {
   pub fn create_proxy(&self) -> EventLoopProxy<T> {
     EventLoopProxy {
       target_window: self.window_target.p.thread_msg_target,
-      event_send: self.thread_msg_sender.clone(),
+      user_events: self.user_events.clone(),
     }
   }
 }
@@ -554,7 +587,7 @@ type ThreadExecFn = Box<Box<dyn FnMut()>>;
 
 pub struct EventLoopProxy<T: 'static> {
   target_window: HWND,
-  event_send: Sender<T>,
+  user_events: Weak<Mutex<UserEventQueue<T>>>,
 }
 unsafe impl<T: Send + 'static> Send for EventLoopProxy<T> {}
 unsafe impl<T: Send + 'static> Sync for EventLoopProxy<T> {}
@@ -563,26 +596,32 @@ impl<T: 'static> Clone for EventLoopProxy<T> {
   fn clone(&self) -> Self {
     Self {
       target_window: self.target_window,
-      event_send: self.event_send.clone(),
+      user_events: self.user_events.clone(),
     }
   }
 }
 
 impl<T: 'static> EventLoopProxy<T> {
   pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
-    unsafe {
-      self
-        .event_send
-        .send(event)
-        .map_err(|channel::SendError(x)| EventLoopClosed(x))?;
-      let _ = PostMessageW(
+    let Some(user_events) = self.user_events.upgrade() else {
+      return Err(EventLoopClosed(event));
+    };
+    let id = user_events.lock().push(event);
+    let posted = unsafe {
+      PostMessageW(
         Some(self.target_window),
         *USER_EVENT_MSG_ID,
         WPARAM(0),
         LPARAM(0),
-      );
-      Ok(())
+      )
+    };
+    if posted.is_ok() {
+      return Ok(());
     }
+    // No message will wake the event loop for this event. Hand it back to the caller, unless
+    // the event loop already took it while handling an earlier message.
+    let event = user_events.lock().take_back(id);
+    event.map_or(Ok(()), |event| Err(EventLoopClosed(event)))
   }
 }
 
@@ -691,18 +730,19 @@ fn create_event_target_window<T: 'static>() -> HWND {
 fn insert_event_target_window_data<T>(
   thread_msg_target: HWND,
   event_loop_runner: EventLoopRunnerShared<T>,
-) -> Sender<T> {
-  let (tx, rx) = channel::unbounded();
+) -> Weak<Mutex<UserEventQueue<T>>> {
+  let user_events = Arc::new(Mutex::new(UserEventQueue::new()));
+  let senders = Arc::downgrade(&user_events);
 
   let userdata = ThreadMsgTargetData {
     event_loop_runner,
-    user_event_receiver: rx,
+    user_events,
   };
   let input_ptr = Box::into_raw(Box::new(userdata));
 
   util::SetWindowLongPtrW(thread_msg_target, GWL_USERDATA, input_ptr as isize);
 
-  tx
+  senders
 }
 
 /// Capture mouse input, allowing `window` to receive mouse events when the cursor is outside of
@@ -2355,7 +2395,10 @@ unsafe extern "system" fn thread_event_target_callback<T: 'static>(
     }
 
     _ if msg == *USER_EVENT_MSG_ID => {
-      while let Ok(event) = userdata.user_event_receiver.try_recv() {
+      loop {
+        // Release the lock before the event handler runs, since it may send more events.
+        let event = userdata.user_events.lock().pop();
+        let Some(event) = event else { break };
         userdata.send_event(Event::UserEvent(event));
       }
       let _ = RedrawWindow(Some(window), None, None, RDW_INTERNALPAINT);

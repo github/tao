@@ -379,6 +379,11 @@ impl<T: 'static> EventLoopProxy<T> {
   /// function.
   ///
   /// Returns an `Err` if the associated `EventLoop` no longer exists.
+  ///
+  /// ## Platform-specific
+  ///
+  /// - **Windows:** Also returns an `Err` if the event loop cannot be woken up to receive the
+  ///   event, for example because its message queue is full. The event is not delivered.
   pub fn send_event(&self, event: T) -> Result<(), EventLoopClosed<T>> {
     self.event_loop_proxy.send_event(event)
   }
